@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-odp.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -162,10 +163,11 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                 const llama_model * weights = nullptr);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, bool prefill = false);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -295,7 +297,8 @@ public:
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only = false, size_t * sizes = nullptr, const llama_model * weights = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
@@ -306,9 +309,10 @@ private:
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const;
+                          llm_graph_type   gtype,
+                       const llama_model * weights = nullptr) const;
 
-    llm_graph_cb graph_get_cb() const;
+    llm_graph_cb graph_get_cb(const llama_model & weights) const;
 
     // parameters defining the backend scheduler instance
     struct sched_params {
@@ -325,6 +329,7 @@ private:
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+    void sched_set_prefill(bool prefill);
 
     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
     std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
@@ -429,6 +434,7 @@ private:
 
     std::vector<swap_info> output_swaps;
 
+    std::unique_ptr<llama_odp_stream> odp;
     ggml_backend_sched_ptr sched;
 
     // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context

@@ -1224,7 +1224,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     bool is_lazy = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const bool carve_out = (flags & TENSOR_CARVE_OUT) && !ggml_backend_buft_is_host(buft);
+        const ctx_key key { buft, is_lazy, carve_out };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {

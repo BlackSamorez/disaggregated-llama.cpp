@@ -3254,6 +3254,11 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_ubatch = params_spec.n_ubatch;
     }
 
+    // The target handles prefill. The draft processes the same prompt with its own weights.
+    result.prefiller = {};
+    result.prefiller_storage.reset();
+    result.prefiller_carve_out = false;
+
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
     result.moe_cache_fit  = false;

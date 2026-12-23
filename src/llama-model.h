@@ -822,7 +822,11 @@ struct llama_rope_params {
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it
 };
 
+struct llama_odp_source;
+
 struct llama_model {
+    std::unique_ptr<llama_model>      prefiller;
+    std::unique_ptr<llama_odp_source> odp;
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 

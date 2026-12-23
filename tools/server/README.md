@@ -195,6 +195,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--video-ffmpeg-dir DIR` | path to the directory containing ffmpeg and ffprobe (default: search in PATH)<br/>(env: LLAMA_ARG_VIDEO_FFMPEG_DIR) |
 | `-a, --alias STRING` | set model name aliases, comma-separated (to be used by API)<br/>(env: LLAMA_ARG_ALIAS) |
 | `--tags STRING` | set model tags, comma-separated (informational, not used for routing)<br/>(env: LLAMA_ARG_TAGS) |
+| `--prefiller FNAME` | local GGUF to process prompts with the decoder's KV cache<br/>(env: LLAMA_ARG_PREFILLER) |
+| `--prefiller-storage ram\|ssd` | source of offloaded prompt weights (default: ram)<br/>(env: LLAMA_ARG_PREFILLER_STORAGE) |
+| `--prefiller-carve-out, --no-prefiller-carve-out` | temporarily reuse idle decoder memory for two prefill layers (default: disabled)<br/>(env: LLAMA_ARG_PREFILLER_CARVE_OUT) |
 | `--embd-normalize N` | normalisation for embeddings (default: 2) (-1=none, 0=max absolute int16, 1=taxicab, 2=euclidean, >2=p-norm) |
 | `--host HOST` | IP addresses to listen on, comma-separated, or UNIX socket paths ending in .sock; with multiple TCP addresses, :: binds IPv6 only; overlapping addresses result in undefined behavior (default: 127.0.0.1)<br/>(env: LLAMA_ARG_HOST) |
 | `--port PORT` | port to listen (default: 9931)<br/>(env: LLAMA_ARG_PORT) |
@@ -354,6 +357,18 @@ services:
       LLAMA_ARG_ENDPOINT_METRICS: 1
       LLAMA_ARG_PORT: 8080
 ```
+
+### Offloaded disaggregated prefill
+
+Use `--prefiller` with a local GGUF trained or evaluated for your decoder. The prefiller processes the prompt and supplies the logits for the first token. Generation continues with the decoder in the same context. This experimental mode supports one causal text slot.
+
+```sh
+llama-server -m decoder.gguf --prefiller prefiller.gguf -np 1 -sm none -ngl all
+```
+
+Offloaded weights live in RAM by default. Use `--prefiller-storage ssd` to read them from the GGUF on demand. Warm file pages may already be in RAM. On one CUDA device, `--prefiller-carve-out` can save VRAM by borrowing idle decoder weights and keeping a backup in RAM.
+
+Short prompts can be slower. Each microbatch can require another pass over the weights. Check fit with `llama-fit-params --fit-print on` and the same model and batch options. See [pair compatibility and flags](../../docs/development/odp-integration-plan.md) and [measured time to first token](../../docs/development/odp-validation.md).
 
 ### Prompt cache on disk
 

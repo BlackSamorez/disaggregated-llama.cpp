@@ -224,6 +224,11 @@ extern "C" {
         LLAMA_LAZY_MODE_ON   = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
     };
 
+    enum llama_prefiller_storage {
+        LLAMA_PREFILLER_STORAGE_RAM = 0, // load offloaded weights into host memory
+        LLAMA_PREFILLER_STORAGE_SSD = 1, // read offloaded weights from GGUF shards on demand
+    };
+
     enum llama_context_type {
         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
         LLAMA_CONTEXT_TYPE_MTP     = 1,
@@ -309,6 +314,7 @@ extern "C" {
     enum llama_process_type {
         LLAMA_PROCESS_TYPE_ENCODE,
         LLAMA_PROCESS_TYPE_DECODE,
+        LLAMA_PROCESS_TYPE_PREFILL,  // use the paired model for this prompt batch
     };
 
     struct llama_model_kv_override {
@@ -359,6 +365,10 @@ extern "C" {
         // override key-value pairs of the model meta data
         const struct llama_model_kv_override * kv_overrides;
 
+        // Optional local prefiller GGUF, loaded together with the decoder.
+        const char * prefiller;
+        enum llama_prefiller_storage prefiller_storage;
+
         // Keep the booleans together to avoid misalignment during copy-by-value.
         bool vocab_only;      // only load the vocabulary, no weights
         bool check_tensors;   // validate model tensor data
@@ -366,6 +376,7 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool prefiller_carve_out; // reuse idle decoder weights during prefill
     };
 
     struct llama_sampler_seq_config {
@@ -1121,6 +1132,8 @@ extern "C" {
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
+    // PREFILL processes a homogeneous prompt batch with the paired prefiller.
+    // Continue with DECODE on the same sequences and context.
     // Return values are the same as llama_decode()
     LLAMA_API int32_t llama_process(
                                 struct llama_context * ctx,

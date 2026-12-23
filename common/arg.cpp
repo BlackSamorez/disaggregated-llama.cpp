@@ -946,6 +946,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
+    if (params.prefiller.path.empty() && (params.prefiller_storage || params.prefiller_carve_out)) {
+        throw std::invalid_argument("prefiller storage and carve-out require --prefiller");
+    }
+
     postprocess_cpu_params(params.cpuparams,       nullptr);
     postprocess_cpu_params(params.cpuparams_batch, &params.cpuparams);
 
@@ -3154,6 +3158,33 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.model.path = value;
         }
     ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
+    add_opt(common_arg(
+        {"--prefiller"}, "FNAME",
+        "local GGUF to process prompts with the decoder's KV cache",
+        [](common_params & params, const std::string & value) {
+            params.prefiller.path = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_FIT_PARAMS}).set_env("LLAMA_ARG_PREFILLER"));
+    add_opt(common_arg(
+        {"--prefiller-storage"}, "ram|ssd",
+        "source of offloaded prompt weights (default: ram)",
+        [](common_params & params, const std::string & value) {
+            if (value == "ram") {
+                params.prefiller_storage = LLAMA_PREFILLER_STORAGE_RAM;
+            } else if (value == "ssd") {
+                params.prefiller_storage = LLAMA_PREFILLER_STORAGE_SSD;
+            } else {
+                throw std::invalid_argument("--prefiller-storage expects ram or ssd");
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_FIT_PARAMS}).set_env("LLAMA_ARG_PREFILLER_STORAGE"));
+    add_opt(common_arg(
+        {"--prefiller-carve-out"}, {"--no-prefiller-carve-out"},
+        "temporarily reuse idle decoder memory for two prefill layers (default: disabled)",
+        [](common_params & params, bool value) {
+            params.prefiller_carve_out = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_FIT_PARAMS}).set_env("LLAMA_ARG_PREFILLER_CARVE_OUT"));
     add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"

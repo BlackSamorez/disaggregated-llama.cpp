@@ -1543,6 +1543,75 @@ static std::string get_device_label(ggml_backend_dev_t dev) {
     return std::string(desc) + " (" + name + ")";
 }
 
+// The same GGUF on both sides must preserve the logits across a one-token phase change.
+static bool check_prefiller(const std::string &             path,
+                            std::vector<ggml_backend_dev_t> devs,
+                            const llama_tokens &            tokens,
+                            llama_prefiller_storage         storage,
+                            bool                            carve_out) {
+    devs.push_back(nullptr);
+    auto mp                = llama_model_default_params();
+    mp.devices             = devs.data();
+    mp.prefiller           = path.c_str();
+    mp.prefiller_storage   = storage;
+    mp.prefiller_carve_out = carve_out;
+    mp.load_mode           = LLAMA_LOAD_MODE_NONE;
+    mp.progress_callback   = silent_model_load_progress;
+    llama_model_ptr model(llama_model_load_from_file(path.c_str(), mp));
+    if (!model) {
+        return false;
+    }
+
+    auto cp      = llama_context_default_params();
+    cp.n_ctx     = 256;
+    cp.n_ubatch  = 64;
+    cp.n_threads = cp.n_threads_batch = 4;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!ctx) {
+        return false;
+    }
+
+    const int          n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    std::vector<float> logits[2];
+    for (int paired = 0; paired < 2; ++paired) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        int off = 0;
+        for (int n : { (int) tokens.size() - 2, 1, 1 }) {
+            auto       batch = common_batch_get_one(ctx.get(), tokens.data() + off, n);
+            const auto phase = paired && off + n < (int) tokens.size() ? LLAMA_PROCESS_TYPE_PREFILL : LLAMA_PROCESS_TYPE_DECODE;
+            if (llama_process(ctx.get(), phase, batch.get()) != 0) {
+                return false;
+            }
+            const float * row = llama_get_logits_ith(ctx.get(), -1);
+            logits[paired].insert(logits[paired].end(), row, row + n_vocab);
+            off += n;
+        }
+    }
+    if (!(nmse(logits[0], logits[1]) <= 1e-5)) {
+        return false;
+    }
+
+    // Zeroing the decoder's final norm must only affect the decode step.
+    auto norms = llama_quant_get_tensors(model.get(), "output_norm.weight");
+    if (norms.size() != 1) {
+        return false;
+    }
+    ggml_backend_tensor_memset(norms.front(), 0, 0, ggml_nbytes(norms.front()));
+    llama_memory_clear(llama_get_memory(ctx.get()), true);
+    for (auto phase : { LLAMA_PROCESS_TYPE_PREFILL, LLAMA_PROCESS_TYPE_DECODE }) {
+        auto batch = common_batch_get_one(ctx.get(), tokens.data(), 1);
+        if (llama_process(ctx.get(), phase, batch.get()) != 0) {
+            return false;
+        }
+        const float * row = llama_get_logits_ith(ctx.get(), -1);
+        const bool zero = std::all_of(row, row + n_vocab, [](float x) { return x == 0.0f; });
+        if (zero != (phase == LLAMA_PROCESS_TYPE_DECODE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static int test_backends(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -1833,6 +1902,13 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         }
 
                         fclose(file);
+                        if (arch == LLM_ARCH_LLAMA && !moe && dc.devs.size() <= 1 &&
+                            (!check_prefiller(path, dc.devs, tokens, LLAMA_PREFILLER_STORAGE_RAM, false) ||
+                             !check_prefiller(path, dc.devs, tokens, LLAMA_PREFILLER_STORAGE_RAM, true) ||
+                             (llama_supports_mmap() && !check_prefiller(path, dc.devs, tokens, LLAMA_PREFILLER_STORAGE_SSD, true)))) {
+                            test_ok          = false;
+                            status_roundtrip = "\033[1;31mFAIL\033[0m (prefiller)";
+                        }
                         std::filesystem::remove(path);
                     }
                 }

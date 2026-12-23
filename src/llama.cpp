@@ -8,6 +8,7 @@
 #include "llama-mmap.h"
 #include "llama-vocab.h"
 #include "llama-model-loader.h"
+#include "llama-odp.h"
 #include "llama-model-saver.h"
 #include "llama-model.h"
 
@@ -314,8 +315,11 @@ static bool llama_prepare_model_devices(const llama_model_params & params, llama
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static std::pair<int, llama_model *> llama_model_load(struct gguf_context * metadata, llama_model_set_tensor_data_t set_tensor_data, void * set_tensor_data_ud,
-        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params) {
+        const std::string & fname, std::vector<std::string> & splits, FILE * file, llama_model_params & params, llama_model * decoder = nullptr) {
     try {
+        if (params.prefiller && params.split_mode == LLAMA_SPLIT_MODE_TENSOR) {
+            throw std::runtime_error("prefiller does not support tensor parallelism");
+        }
         llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits, file, params.load_mode,
             params.check_tensors, params.no_alloc, params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
 
@@ -365,10 +369,40 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             return {0, model_ptr.release()};
         }
 
+        if (decoder) {
+            model->odp.reset(new llama_odp_source(*decoder, *model, params));
+        }
         if (!model->load_tensors(ml)) {
             return {-2, nullptr};
         }
 
+        if (decoder) {
+            if (model->tok_embd != decoder->tok_embd || model->output != decoder->output || model->output_b != decoder->output_b) {
+                throw std::runtime_error("unsupported prefiller endpoints");
+            }
+            if (params.prefiller_storage == LLAMA_PREFILLER_STORAGE_SSD && !params.no_alloc) {
+                model->odp->files = std::move(ml.files);
+            }
+        } else if (params.prefiller) {
+            const bool ssd = params.prefiller_storage == LLAMA_PREFILLER_STORAGE_SSD;
+
+            auto pp                  = params;
+            pp.prefiller             = nullptr;
+            pp.load_mode             = LLAMA_LOAD_MODE_NONE;
+            pp.lazy_mode             = ssd ? LLAMA_LAZY_MODE_ON : LLAMA_LAZY_MODE_OFF;
+            pp.use_extra_bufts       = false;
+            pp.no_host               = true;
+            pp.tensor_buft_overrides = nullptr;
+            pp.load_mtp              = false;
+            std::vector<std::string> parts;
+            const auto pair = llama_model_load(nullptr, nullptr, nullptr, params.prefiller, parts, nullptr, pp, model);
+            if (pair.first != 0) {
+                return { pair.first, nullptr };
+            }
+            model->prefiller.reset(pair.second);
+            LLAMA_LOG_INFO("%s: paired prefiller from %s, %zu offloaded tensors\n", __func__,
+                           ssd ? "SSD" : "RAM", pair.second->odp->weights.size());
+        }
         return {0, model_ptr.release()};
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());

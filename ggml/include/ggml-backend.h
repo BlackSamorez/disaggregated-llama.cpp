@@ -400,6 +400,24 @@ extern "C" {
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
+    // Optional external storage for split-local weight copies. bind runs before graph allocation.
+    // before_split orders uploads before consumers, including the first split reading barrier.
+    struct ggml_backend_sched_weight_stream {
+        void *                     user_data;
+        const struct ggml_tensor * barrier;
+        // Weights in the same group can share a split. Return -1 for ordinary scheduling.
+        int (*group)(void * user_data, ggml_backend_t backend, const struct ggml_tensor * src);
+        bool (*bind)(void *                     user_data,
+                     int                        split,
+                     ggml_backend_t             backend,
+                     const struct ggml_tensor * src,
+                     struct ggml_tensor *       dst);
+        enum ggml_status (*before_split)(void * user_data, int split, bool barrier);
+    };
+
+    GGML_API void ggml_backend_sched_set_weight_stream(ggml_backend_sched_t                            sched,
+                                                       const struct ggml_backend_sched_weight_stream * stream);
+
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 

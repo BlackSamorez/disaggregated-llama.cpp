@@ -360,6 +360,7 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+    int32_t       n_prefilled = 0;  // length of the cached prefix written by the prefiller
 
     // the slot waits for the task of another slot to process the start of the prompt, then copies it
     int     id_slot_donor  = -1;
@@ -427,6 +428,7 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+        n_prefilled = 0;
 
         shares_cells = false;
     }
@@ -4440,6 +4442,10 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+                                if (!params_base.prefiller.path.empty()) {
+                                    // Reprocess previous replies as prompt tokens to match a fresh prefill.
+                                    n_past = std::min(n_past, slot.n_prefilled);
+                                }
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -4461,6 +4467,7 @@ private:
 
                                 // a shared cell cannot be shifted, it would move for the other slot too
                                 const bool can_cache_reuse =
+                                    params_base.prefiller.path.empty() &&
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
                                     !slot.prompt.tokens.has_mtmd &&
                                     !slot.shares_cells;
@@ -4634,6 +4641,7 @@ private:
                             SLT_WRN(slot, "n_past was set to %d\n", n_past);
                         }
 
+                        slot.n_prefilled              = std::min(slot.n_prefilled, n_past);
                         slot.stats.n_prompt_cached    = n_past;
                         slot.stats.n_prompt_processed = 0;
 
@@ -5085,8 +5093,15 @@ private:
             }
         }
 
+        const bool paired     = !params_base.prefiller.path.empty();
+        const bool prefill    = paired && batch.tokens[off].is_prompt;
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
+            // A single slot can only be in one phase. The decode handler reports scheduler errors and clears the slot.
+            if (paired && batch.tokens[i].is_prompt != prefill) {
+                throw std::runtime_error(
+                    "internal scheduling error: single-slot prefiller batch mixes prompt and generation tokens");
+            }
             has_output |= batch.tokens[i].output;
         }
 
@@ -5094,7 +5109,8 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = llama_process(ctx_tgt, prefill ? LLAMA_PROCESS_TYPE_PREFILL : LLAMA_PROCESS_TYPE_DECODE,
+                                batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -5131,7 +5147,9 @@ private:
                     err = "Compute error.";
                 }
 
-                // TODO: handle ret == 2 (abort) when we start aborting
+                if (paired && ret == 2) {
+                    err = "Processing aborted.";
+                }
 
                 if (!err.empty()) {
                     SRV_ERR("%s off = %d, n_batch = %d, ret = %d\n", err.c_str(), off, n_batch, ret);
@@ -5171,6 +5189,7 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
+                // The draft consumes the target batch to update its own state. Drafting starts during generation.
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -5211,6 +5230,14 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
+        if (!params_base.prefiller.path.empty()) {
+            for (int i = off; i < off + n_batch_tokens; ++i) {
+                const auto & t = batch.tokens[i];
+                if (t.is_prompt) {
+                    slots[t.id_slot].n_prefilled = t.pos[0] + 1;
+                }
+            }
+        }
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
