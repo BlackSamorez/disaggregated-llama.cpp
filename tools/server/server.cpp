@@ -153,7 +153,7 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_parallel = 1;
         }
 
-        if (!params.prefiller.path.empty()) {
+        if (!params.prefiller.empty()) {
             if (params.n_parallel > 1 || params.embedding || !params.mmproj.path.empty() || !params.mmproj.url.empty() ||
                 !params.control_vectors.empty() || !params.lora_adapters.empty() ||
                 !params.slot_save_path.empty() || !params.cache_disk_path.empty()) {

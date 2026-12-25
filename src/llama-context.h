@@ -8,7 +8,6 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
-#include "llama-odp.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -18,6 +17,7 @@
 #include <vector>
 
 struct llama_model;
+struct llama_odp_stream;
 class llama_batch_allocr;
 class llama_moe_cache;
 

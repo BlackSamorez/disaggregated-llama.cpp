@@ -946,7 +946,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     // parse all CLI args now, so that -hf is available below for remote preset resolution
     parse_cli_args();
 
-    if (params.prefiller_carve_out && params.prefiller.path.empty()) {
+    if (params.prefiller_carve_out && params.prefiller.empty()) {
         throw std::invalid_argument("--prefiller-carve-out requires --prefiller");
     }
 
@@ -3162,7 +3162,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         {"--prefiller"}, "FNAME",
         "load prompt weights from a local GGUF into RAM and use the decoder's KV cache",
         [](common_params & params, const std::string & value) {
-            params.prefiller.path = value;
+            params.prefiller = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_FIT_PARAMS}).set_env("LLAMA_ARG_PREFILLER"));
     add_opt(common_arg(

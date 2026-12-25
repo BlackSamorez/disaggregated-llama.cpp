@@ -1580,7 +1580,8 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
-    this->params.prefiller = nullptr;
+    this->params.prefiller_carve_out = params.prefiller && params.prefiller_carve_out;
+    this->params.prefiller           = nullptr;
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.

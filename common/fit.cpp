@@ -461,7 +461,7 @@ static void common_params_fit_impl(
     projected_free_per_device.reserve(nd);
 
     if (nd == 0) {
-        sum_projected_used = dmds_full.back().mb.total() - (mparams->prefiller ? dmds_full.back().model_lazy : 0);
+        sum_projected_used = dmds_full.back().mb.total();
         sum_free           = host_available ? host_available : dmds_full.back().total;
         sum_projected_free = sum_free - sum_projected_used;
         LOG_TRC("%s: projected to use %" PRId64 " MiB of host memory vs. %" PRId64 " MiB of host memory\n",
@@ -563,8 +563,7 @@ static void common_params_fit_impl(
                     dmds_t dmds_min_ctx = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, log_level);
                     add_extra_memory(dmds_min_ctx);
                     if (nd == 0) {
-                        sum_projected_used_min_ctx =
-                            dmds_min_ctx.back().mb.total() - (mparams->prefiller ? dmds_min_ctx.back().model_lazy : 0);
+                        sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
                     } else {
                         for (size_t id = 0; id < nd; id++) {
                             sum_projected_used_min_ctx += dmds_min_ctx[id].mb.total();
@@ -1291,9 +1290,6 @@ common_params_fit_status common_fit_print(
         printf("\n");
     }
 
-    if (mparams->prefiller) {
-        dmd.back().mb.model -= dmd.back().model_lazy;
-    }
     printf("Host ");
     printf("%zu ", dmd.back().mb.model/1024/1024);
     printf("%zu ", dmd.back().mb.context/1024/1024);

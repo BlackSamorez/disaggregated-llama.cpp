@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-odp.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"

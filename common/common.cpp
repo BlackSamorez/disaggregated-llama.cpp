@@ -1751,9 +1751,9 @@ void common_moe_cache_fit(common_params & params) {
     }
 }
 
-bool common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
+void common_fit_apply(common_params & params, llama_model_params & mparams, llama_context_params & cparams) {
     if (!params.fit_params) {
-        return true;
+        return;
     }
 
     COM_TRC("%s", "fitting params to device memory ...\n");
@@ -1781,14 +1781,13 @@ bool common_fit_apply(common_params & params, llama_model_params & mparams, llam
         /*.shares_compute =*/ params.speculative.draft.ctx_paired,
     };
 
-    const auto status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
+    common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
         params.fit_params_target.data(),
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
-    return status == COMMON_PARAMS_FIT_STATUS_SUCCESS;
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :
@@ -1798,10 +1797,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    if (!common_fit_apply(params, mparams, cparams) && mparams.prefiller) {
-        LOG_ERR("%s: failed to fit decoder and prefiller, check --fit-print\n", __func__);
-        return;
-    }
+    common_fit_apply(params, mparams, cparams);
 
     llama_model * model = common_model_load(params.model.get_paths(), mparams);
     if (model == NULL) {
@@ -2219,7 +2215,7 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.devices = params.devices.data();
     }
 
-    mparams.prefiller           = params.prefiller.path.empty() ? nullptr : params.prefiller.path.c_str();
+    mparams.prefiller           = params.prefiller.empty() ? nullptr : params.prefiller.c_str();
     mparams.prefiller_carve_out = params.prefiller_carve_out;
 
     mparams.n_gpu_layers    = params.n_gpu_layers;

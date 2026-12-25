@@ -4442,7 +4442,7 @@ private:
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
-                                if (!params_base.prefiller.path.empty()) {
+                                if (!params_base.prefiller.empty()) {
                                     // Reprocess previous replies as prompt tokens to match a fresh prefill.
                                     n_past = std::min(n_past, slot.n_prefilled);
                                 }
@@ -4467,7 +4467,7 @@ private:
 
                                 // a shared cell cannot be shifted, it would move for the other slot too
                                 const bool can_cache_reuse =
-                                    params_base.prefiller.path.empty() &&
+                                    params_base.prefiller.empty() &&
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
                                     !slot.prompt.tokens.has_mtmd &&
                                     !slot.shares_cells;
@@ -5093,14 +5093,12 @@ private:
             }
         }
 
-        const bool paired     = !params_base.prefiller.path.empty();
-        const bool prefill    = paired && batch.tokens[off].is_prompt;
+        const bool paired  = !params_base.prefiller.empty();
+        const bool prefill = paired && batch.tokens[off].is_prompt;
         bool has_output = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
-            // A single slot can only be in one phase. The decode handler reports scheduler errors and clears the slot.
             if (paired && batch.tokens[i].is_prompt != prefill) {
-                throw std::runtime_error(
-                    "internal scheduling error: single-slot prefiller batch mixes prompt and generation tokens");
+                throw std::runtime_error("internal scheduling error: single-slot prefiller batch mixes prompt and generation tokens");
             }
             has_output |= batch.tokens[i].output;
         }
@@ -5179,6 +5177,11 @@ private:
 
             return false; // retry with the updated n_batch
         } else {
+            if (prefill) {
+                const auto & last = batch.tokens[off + batch.view.size() - 1];
+                slots[last.id_slot].n_prefilled = last.pos[0] + 1;
+            }
+
             // success, apply batch metrics
             metrics_post_decode(off, batch.view.size(), has_output);
         }
@@ -5189,7 +5192,6 @@ private:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
-                // The draft consumes the target batch to update its own state. Drafting starts during generation.
                 ok = common_speculative_process(spec.get(), batch.view);
             });
 
@@ -5230,14 +5232,6 @@ private:
     }
 
     void post_decode(int32_t n_batch_tokens, int32_t off) {
-        if (!params_base.prefiller.path.empty()) {
-            for (int i = off; i < off + n_batch_tokens; ++i) {
-                const auto & t = batch.tokens[i];
-                if (t.is_prompt) {
-                    slots[t.id_slot].n_prefilled = t.pos[0] + 1;
-                }
-            }
-        }
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
             return idx >= off && idx < off + n_batch_tokens;
