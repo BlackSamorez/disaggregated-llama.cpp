@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-odp.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -1579,6 +1580,7 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+    this->params.prefiller = nullptr;
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.
@@ -1589,6 +1591,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
+    prefiller.reset();
     for (auto * lora : loras) {
         delete lora;
     }
@@ -2572,10 +2575,31 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    if (odp && !(flags & TENSOR_SKIP) && (tn.tensor == LLM_TENSOR_TOKEN_EMBD || tn.tensor == LLM_TENSOR_OUTPUT) &&
+            tn.suffix && (strcmp(tn.suffix, "weight") == 0 || strcmp(tn.suffix, "bias") == 0)) {
+        return odp->share_tensor(*this, ml, tn, ne, flags);
+    }
+
+    bool stage = false;
+    if ((odp || params.prefiller_carve_out) && !(flags & TENSOR_SKIP) && tn.bid >= 0 && tn.suffix &&
+            strcmp(tn.suffix, "weight") == 0 && ne.size() > 1 && std::any_of(ne.begin() + 1, ne.end(), [](int64_t n) { return n > 1; })) {
+        const auto info = llm_tensor_info_for(tn.tensor);
+        if (info.layer == LLM_TENSOR_LAYER_REPEATING && (info.op == GGML_OP_MUL_MAT || info.op == GGML_OP_MUL_MAT_ID)) {
+            if (odp) {
+                stage = true;
+                buft_list_layer = &pimpl->cpu_buft_list;
+            } else {
+                flags |= llama_model_loader::TENSOR_CARVE_OUT;
+            }
+        }
+    }
     ggml_tensor * t = ml.create_tensor(
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
+    if (stage && t) {
+        odp->weights.emplace(t, tn.bid);
+    }
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
         return t;
     }
@@ -2618,6 +2642,9 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
                 throw std::runtime_error(format("input scale tensor %s must be scalar or have one value per expert", s->name));
             }
             (*map)[t] = s;
+            if (stage) {
+                odp->weights.emplace(s, tn.bid);
+            }
         }
     }
 
@@ -2687,6 +2714,9 @@ bool llama_model::no_host() const {
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> ret;
+    if (prefiller) {
+        ret = prefiller->memory_breakdown();
+    }
     for (const auto & [ctx, bufs] : pimpl->ctxs_bufs) {
         if (no_alloc()) {
             GGML_ASSERT(bufs.size() == 1);
@@ -3312,6 +3342,8 @@ llama_model_params llama_model_default_params() {
         /*.no_host                     =*/ false,
         /*.no_alloc                    =*/ false,
         /*.load_mtp                    =*/ false,
+        /*.prefiller_carve_out         =*/ false,
+        /*.prefiller                   =*/ nullptr,
     };
 
     return result;

@@ -399,6 +399,22 @@ static void test(void) {
     assert(params.speculative.draft.n_max == 123);
 
     {
+        common_params paired;
+        argv = { "binary_name", "--prefiller", "prompt.gguf", "--prefiller-carve-out" };
+        assert(common_params_parse(argv.size(), list_str_to_char(argv).data(), paired, LLAMA_EXAMPLE_SERVER));
+        auto mp = common_model_params_to_llama(paired);
+        assert(std::string(mp.prefiller) == "prompt.gguf" && mp.prefiller_carve_out);
+        auto       draft = common_base_params_to_speculative(paired);
+        const auto md    = common_model_params_to_llama(draft);
+        assert(!md.prefiller && !md.prefiller_carve_out);
+    }
+    {
+        common_params paired;
+        argv = { "binary_name", "--prefiller-carve-out" };
+        assert(!common_params_parse(argv.size(), list_str_to_char(argv).data(), paired, LLAMA_EXAMPLE_SERVER));
+    }
+
+    {
         common_params synth_params;
         argv = {"binary_name", "--spec-synth-len", "3.4"};
         assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), synth_params, LLAMA_EXAMPLE_SERVER));

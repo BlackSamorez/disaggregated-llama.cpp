@@ -26,8 +26,7 @@ struct common_fit_extra_model {
     bool shares_compute;
 };
 
-// fits mparams and cparams to free device memory (assumes system memory is unlimited)
-//   - returns true if the parameters could be successfully modified to fit device memory
+// fits mparams and cparams to free device memory and checks available host memory for a paired prefiller
 //   - this function is NOT thread safe because it modifies the global llama logger state
 //   - only parameters that have the same value as in llama_default_model_params are modified
 //     with the exception of the context size which is modified if and only if equal to 0
@@ -43,7 +42,7 @@ common_params_fit_status common_fit_params(
                      ggml_log_level   log_level);            // minimum log level to print during fitting, lower levels go to debug log
 
 // print estimated memory to stdout
-void common_fit_print(
+common_params_fit_status common_fit_print(
      const std::vector<std::string> & paths_model,
                  llama_model_params * mparams,
                llama_context_params * cparams);

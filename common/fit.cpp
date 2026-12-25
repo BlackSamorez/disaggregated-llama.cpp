@@ -384,6 +384,26 @@ static void common_params_fit_impl(
         }
     };
 
+    const size_t host_available = mparams->prefiller ? llama_get_memory_available() : 0;
+    auto check_host = [&](const dmds_t * measured = nullptr) {
+        if (!host_available) {
+            return;
+        }
+        // A smaller context or a different layer split changes the host allocations of both models.
+        dmds_t fitted;
+        if (!measured) {
+            fitted = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, log_level);
+            add_extra_memory(fitted);
+            measured = &fitted;
+        }
+        const auto & host = measured->back();
+        const size_t need = host.mb.total() - host.model_lazy;
+        if (need > host_available) {
+            throw common_params_fit_exception(string_format(
+                "decoder and prefiller need %zu MiB of RAM, only %zu MiB available", need / MiB, host_available / MiB));
+        }
+    };
+
     // step 1: get data for default parameters and check whether any changes are necessary in the first place
 
     LOG_TRC("%s: getting device memory data for initial parameters:\n", __func__);
@@ -441,10 +461,10 @@ static void common_params_fit_impl(
     projected_free_per_device.reserve(nd);
 
     if (nd == 0) {
-        sum_projected_used = dmds_full.back().mb.total();
-        sum_free           = dmds_full.back().total;
+        sum_projected_used = dmds_full.back().mb.total() - (mparams->prefiller ? dmds_full.back().model_lazy : 0);
+        sum_free           = host_available ? host_available : dmds_full.back().total;
         sum_projected_free = sum_free - sum_projected_used;
-        LOG_TRC("%s: projected to use %" PRId64 " MiB of host memory vs. %" PRId64 " MiB of total host memory\n",
+        LOG_TRC("%s: projected to use %" PRId64 " MiB of host memory vs. %" PRId64 " MiB of host memory\n",
             __func__, sum_projected_used/MiB, sum_free/MiB);
         if (sum_projected_free >= margins[0]) {
             LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of system memory, no changes needed\n",
@@ -479,6 +499,7 @@ static void common_params_fit_impl(
             if (projected_free_per_device[0] >= margins[0]) {
                 LOG_TRC("%s: will leave %" PRId64 " >= %" PRId64 " MiB of free device memory, no changes needed\n",
                     __func__, projected_free_per_device[0]/MiB, margins[0]/MiB);
+                check_host(&dmds_full);
                 return;
             }
         } else {
@@ -491,6 +512,7 @@ static void common_params_fit_impl(
             }
             if (!changes_needed) {
                 LOG_TRC("%s: targets for free memory can be met on all devices, no changes needed\n", __func__);
+                check_host(&dmds_full);
                 return;
             }
         }
@@ -541,7 +563,8 @@ static void common_params_fit_impl(
                     dmds_t dmds_min_ctx = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, log_level);
                     add_extra_memory(dmds_min_ctx);
                     if (nd == 0) {
-                        sum_projected_used_min_ctx = dmds_min_ctx.back().mb.total();
+                        sum_projected_used_min_ctx =
+                            dmds_min_ctx.back().mb.total() - (mparams->prefiller ? dmds_min_ctx.back().model_lazy : 0);
                     } else {
                         for (size_t id = 0; id < nd; id++) {
                             sum_projected_used_min_ctx += dmds_min_ctx[id].mb.total();
@@ -561,6 +584,7 @@ static void common_params_fit_impl(
                             __func__, n_ctx_max, cparams->n_ctx, memory_reduction/MiB);
                         if (nd <= 1) {
                             LOG_TRC("%s: entire model can be fit by reducing context\n", __func__);
+                            check_host();
                             return;
                         }
                         LOG_TRC("%s: entire model should be fit across devices by reducing context\n", __func__);
@@ -869,6 +893,7 @@ static void common_params_fit_impl(
     }
     if (hp_nex == 0 || global_surplus_cpu_moe <= 0) {
         set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+        check_host();
         return;
     }
 
@@ -1014,6 +1039,7 @@ static void common_params_fit_impl(
     }
 
     set_ngl_tensor_split_tbo(ngl_per_device, overflow_bufts, *mparams);
+    check_host();
 }
 
 enum common_params_fit_status common_fit_params(
@@ -1238,7 +1264,7 @@ void common_memory_breakdown_print(const struct llama_context * ctx) {
     }));
 }
 
-void common_fit_print(
+common_params_fit_status common_fit_print(
         const std::vector<std::string> & paths_model,
         llama_model_params * mparams,
         llama_context_params * cparams) {
@@ -1248,7 +1274,13 @@ void common_fit_print(
     uint32_t hp_nct = 0; // hparams.n_ctx_train
     uint32_t hp_nex = 0; // hparams.n_expert
 
-    auto dmd = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, GGML_LOG_LEVEL_ERROR);
+    std::vector<llama_device_memory_data> dmd;
+    try {
+        dmd = common_get_device_memory_data_impl(paths_model, mparams, cparams, devs, hp_ngl, hp_nsk, hp_nct, hp_nex, nullptr, GGML_LOG_LEVEL_ERROR);
+    } catch (const std::runtime_error & e) {
+        LOG_ERR("%s: failed to estimate memory: %s\n", __func__, e.what());
+        return COMMON_PARAMS_FIT_STATUS_ERROR;
+    }
     GGML_ASSERT(dmd.size() == devs.size() + 1);
 
     for (size_t id = 0; id < devs.size(); id++) {
@@ -1259,9 +1291,14 @@ void common_fit_print(
         printf("\n");
     }
 
+    if (mparams->prefiller) {
+        dmd.back().mb.model -= dmd.back().model_lazy;
+    }
     printf("Host ");
     printf("%zu ", dmd.back().mb.model/1024/1024);
     printf("%zu ", dmd.back().mb.context/1024/1024);
     printf("%zu ", dmd.back().mb.compute/1024/1024);
     printf("\n");
+
+    return COMMON_PARAMS_FIT_STATUS_SUCCESS;
 }

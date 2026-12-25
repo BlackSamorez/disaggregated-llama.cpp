@@ -1224,7 +1224,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     bool is_lazy = false;
 
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const bool carve_out = (flags & TENSOR_CARVE_OUT) && !ggml_backend_buft_is_host(buft);
+        const ctx_key key { buft, is_lazy, carve_out };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1280,11 +1281,9 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         // skip unused tensors
         if (info.op == GGML_OP_NONE || (flags & TENSOR_SKIP)) {
-            const size_t nbytes = ggml_nbytes(t_meta);
-            LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(), nbytes);
-
-            size_data -= nbytes;
-            n_created++;
+            LLAMA_LOG_WARN("model has unused tensor %s (size = %zu bytes) -- ignoring\n", tn.str().c_str(),
+                           ggml_nbytes(t_meta));
+            skip_tensor(t_meta);
 
             return nullptr;
         }
@@ -1552,6 +1551,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     }
 
     return tensor;
+}
+
+void llama_model_loader::skip_tensor(const ggml_tensor * t) {
+    size_data -= ggml_nbytes(t);
+    n_created++;
 }
 
 void llama_model_loader::done_getting_tensors(bool partial) const {

@@ -195,6 +195,8 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--video-ffmpeg-dir DIR` | path to the directory containing ffmpeg and ffprobe (default: search in PATH)<br/>(env: LLAMA_ARG_VIDEO_FFMPEG_DIR) |
 | `-a, --alias STRING` | set model name aliases, comma-separated (to be used by API)<br/>(env: LLAMA_ARG_ALIAS) |
 | `--tags STRING` | set model tags, comma-separated (informational, not used for routing)<br/>(env: LLAMA_ARG_TAGS) |
+| `--prefiller FNAME` | load prompt weights from a local GGUF into RAM and use the decoder's KV cache<br/>(env: LLAMA_ARG_PREFILLER) |
+| `--prefiller-carve-out, --no-prefiller-carve-out` | temporarily reuse idle decoder memory for two prefill layers (default: disabled)<br/>(env: LLAMA_ARG_PREFILLER_CARVE_OUT) |
 | `--embd-normalize N` | normalisation for embeddings (default: 2) (-1=none, 0=max absolute int16, 1=taxicab, 2=euclidean, >2=p-norm) |
 | `--host HOST` | IP addresses to listen on, comma-separated, or UNIX socket paths ending in .sock; with multiple TCP addresses, :: binds IPv6 only; overlapping addresses result in undefined behavior (default: 127.0.0.1)<br/>(env: LLAMA_ARG_HOST) |
 | `--port PORT` | port to listen (default: 9931)<br/>(env: LLAMA_ARG_PORT) |
@@ -354,6 +356,20 @@ services:
       LLAMA_ARG_ENDPOINT_METRICS: 1
       LLAMA_ARG_PORT: 8080
 ```
+
+### Offloaded disaggregated prefill
+
+Use `--prefiller` with a local GGUF trained or evaluated for your decoder. The prefiller processes the prompt and supplies the logits for the first token. Generation continues with the decoder in the same context. This experimental mode supports one causal text slot.
+
+```sh
+llama-server -m decoder.gguf --prefiller prefiller.gguf -np 1 -sm none -ngl all
+```
+
+The two GGUFs must have compatible architectures, token IDs and attention or recurrent state. They can use different quantizations. The prefiller uses the decoder's token embeddings and output head and keeps its own normalization weights. Check the quality of the pair before deployment.
+
+The prefiller loads its layer matrices into RAM. On one CUDA device, two buffers overlap uploads with computation. Each buffer fits the largest layer. Use `--prefiller-carve-out` to borrow idle decoder memory and keep a backup in RAM. If the buffers do not fit there, the server allocates them separately.
+
+Short prompts can be slower. Each microbatch can require another pass over the weights. Check memory use with `llama-fit-params --fit-print on` and the same model and batch options.
 
 ### Prompt cache on disk
 

@@ -541,6 +541,8 @@ struct common_params {
     struct common_params_diffusion   diffusion;
 
     struct common_params_model model;
+    struct common_params_model prefiller;
+    bool                       prefiller_carve_out = false;
 
     std::set<std::string> model_alias;     // model aliases                                                 // NOLINT
     std::set<std::string> model_tags;      // model tags (informational, not used for routing)              // NOLINT
@@ -1089,7 +1091,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 void common_moe_cache_fit(common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
-void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
+bool common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);
 
 struct llama_model * common_model_load(const std::vector<std::string> & paths, const struct llama_model_params & mparams);
 

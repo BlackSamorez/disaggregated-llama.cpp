@@ -309,6 +309,7 @@ extern "C" {
     enum llama_process_type {
         LLAMA_PROCESS_TYPE_ENCODE,
         LLAMA_PROCESS_TYPE_DECODE,
+        LLAMA_PROCESS_TYPE_PREFILL,  // use the paired model for this prompt batch
     };
 
     struct llama_model_kv_override {
@@ -366,6 +367,9 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+        bool prefiller_carve_out; // reuse idle decoder weights during prefill
+
+        const char * prefiller; // optional local GGUF for prompt processing, loaded into RAM
     };
 
     struct llama_sampler_seq_config {
@@ -1121,6 +1125,10 @@ extern "C" {
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
+    // PREFILL processes a homogeneous prompt batch with the paired prefiller.
+    // Continue with DECODE on the same sequences and context.
+    // Use inference contexts only. Pass the target as ctx_other for draft contexts.
+    // With prefiller_carve_out, do not modify the decoder weights or use the model concurrently.
     // Return values are the same as llama_decode()
     LLAMA_API int32_t llama_process(
                                 struct llama_context * ctx,

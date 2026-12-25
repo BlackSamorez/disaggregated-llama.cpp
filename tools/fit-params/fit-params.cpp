@@ -28,6 +28,10 @@ int llama_fit_params(int argc, char ** argv) {
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
+    if (mparams.prefiller) {
+        // Paired text generation needs one prompt output per sequence.
+        cparams.n_outputs_max = cparams.n_seq_max;
+    }
 
     if (!params.fit_params_print) {
         const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
@@ -70,7 +74,9 @@ int llama_fit_params(int argc, char ** argv) {
         LOG_INF("%s: printing estimated memory in MiB to stdout (device, model, context, compute) ...\n", __func__);
         common_log_flush(common_log_main());
 
-        common_fit_print(params.model.get_paths(), &mparams, &cparams);
+        if (common_fit_print(params.model.get_paths(), &mparams, &cparams) != COMMON_PARAMS_FIT_STATUS_SUCCESS) {
+            return 1;
+        }
     }
 
     return 0;

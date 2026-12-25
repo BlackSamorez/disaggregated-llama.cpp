@@ -69,6 +69,7 @@ struct llama_model_loader {
     static const int TENSOR_ALLOW_RESHAPE   = 1 << 4;
     static const int TENSOR_READ_LAZY       = 1 << 5; // read rows on demand instead of loading whole tensor; requires mmap for now
     static const int TENSOR_NO_SCALE        = 1 << 6; // this weight takes no dequantization scale
+    static const int TENSOR_CARVE_OUT       = 1 << 7; // group idle decoder matrices in a separate buffer
 
     int n_kv      = 0;
     int n_tensors = 0;
@@ -156,14 +157,18 @@ struct llama_model_loader {
         }
     };
 
-    // lazy tensors need dedicated context
+    // Lazy tensors and carve-out candidates need separate contexts.
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool carve_out;
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
+            if (lhs.carve_out != rhs.carve_out) {
+                return lhs.carve_out < rhs.carve_out;
+            }
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
             }
@@ -250,6 +255,7 @@ struct llama_model_loader {
         const llama_hparams & hparams, const buft_list_t * buft_list_cpu, const buft_list_t * buft_list_input, const buft_list_t * buft_list_output,
         const buft_list_t * buft_list_layer, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
+    void skip_tensor(const ggml_tensor * t);
     void done_getting_tensors(bool partial = false) const;
 
     void init_mappings(bool prefetch = true, llama_mlocks * mlock_mmaps = nullptr);

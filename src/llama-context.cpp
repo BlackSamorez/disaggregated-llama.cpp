@@ -663,7 +663,12 @@ llama_context::llama_context(
             }
         }
 
-        cparams.pipeline_parallel = pipeline_parallel;
+        cparams.pipeline_parallel = pipeline_parallel && !model.prefiller;
+        if (model.prefiller && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
+            odp = std::make_unique<llama_odp_stream>(model, backend_ptrs, cparams.op_offload);
+        } else if (model.prefiller && model.prefiller->odp->carve && (!ctx_parent || &ctx_parent->get_model() != &model)) {
+            throw std::runtime_error("MTP must share the target context when borrowing decoder weights");
+        }
 
         if (cparams.pipeline_parallel) {
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
@@ -695,7 +700,7 @@ llama_context::llama_context(
     }
 
     // registered last, so that a constructor that throws leaves no dangling child in the parent
-    if (sched_child) {
+    if (sched_needs_parent_sync()) {
         ctx_parent->ctx_children.push_back(this);
     }
 }
@@ -707,10 +712,10 @@ llama_context::~llama_context() {
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
-    // the children allocate their graphs in the compute buffers of this context, they must be freed first
+    // Free contexts that use this context's buffers or output head first.
     GGML_ASSERT(ctx_children.empty());
 
-    if (sched_child) {
+    if (sched_needs_parent_sync()) {
         auto & children = ctx_parent->ctx_children;
         children.erase(std::remove(children.begin(), children.end(), this), children.end());
     }
@@ -1010,8 +1015,13 @@ llama_context * llama_context::sched_shared_parent() const {
     return parent;
 }
 
+bool llama_context::sched_needs_parent_sync() const {
+    // MTP and draft contexts can read the target head even with separate compute buffers.
+    return sched_child || (ctx_parent && ctx_parent->odp && ctx_parent->odp->borrows_output());
+}
+
 void llama_context::sched_sync_family() {
-    llama_context * root = sched_child ? ctx_parent : this;
+    llama_context * root = sched_needs_parent_sync() ? ctx_parent : this;
     if (root != this) {
         ggml_backend_sched_synchronize(root->sched.get());
     }
@@ -1117,6 +1127,17 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
+    std::vector<size_t> prefiller_sizes;
+    if (odp) {
+        if (model.no_alloc()) {
+            prefiller_sizes.resize(backend_buf_exp_size.size());
+        }
+        if (!graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(), model.no_alloc(),
+                           model.no_alloc() ? prefiller_sizes.data() : nullptr, model.prefiller.get())) {
+            throw std::runtime_error("failed to reserve prefill graph");
+        }
+    }
+
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
@@ -1135,6 +1156,10 @@ void llama_context::sched_reserve() {
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
             }
+        }
+
+        for (size_t i = 0; i < prefiller_sizes.size(); ++i) {
+            backend_buf_exp_size[i] = std::max(backend_buf_exp_size[i], prefiller_sizes[i]);
         }
 
         n_splits_pp        = ggml_backend_sched_get_n_splits(sched.get());
@@ -1345,6 +1370,8 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+
+        sched_set_prefill(false);
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2159,7 +2186,11 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+llm_graph_result * llama_context::process_ubatch(const llama_ubatch &     ubatch,
+                                                 llm_graph_type           gtype,
+                                                 llama_memory_context_i * mctx,
+                                                 ggml_status &            ret,
+                                                 const llama_model *      weights) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2171,7 +2202,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
+    const auto gparams = graph_params(res, ubatch, mctx, gtype, weights);
+
+    // The prefiller uses the compute buffer without the decoder's cached expert banks.
+    if (weights && moe_cache) {
+        moe_cache->borrow_invalidate();
+    }
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
@@ -2188,7 +2224,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         try {
-            gf = model.build_graph(gparams);
+            gf = gparams.model->build_graph(gparams);
         } catch (const std::exception & err) {
             LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
             gf = nullptr;
@@ -2202,6 +2238,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        sched_set_prefill(weights != nullptr);
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
@@ -2509,7 +2546,15 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp) {
+int llama_context::decode(const llama_batch_ext & batch_inp, bool prefill) {
+    if (prefill && opt_ctx) {
+        LLAMA_LOG_ERROR("%s: prefiller requires an inference context\n", __func__);
+        return -1;
+    }
+    if (prefill && !odp) {
+        LLAMA_LOG_ERROR("%s: no prefiller loaded\n", __func__);
+        return -1;
+    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -2763,7 +2808,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
+        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status,
+                                          prefill ? model.prefiller.get() : nullptr);
 
         if (!res) {
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -3304,6 +3350,9 @@ void llama_context::output_reorder() {
 
 uint32_t llama_context::graph_max_nodes() const {
     uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    if (odp) {
+        res = std::max<uint32_t>(res, model.prefiller->graph_nodes_per_tensor() * model.prefiller->n_tensors());
+    }
     for (const auto & lora : model.loras) {
         res += lora->get_n_nodes();
     }
@@ -3399,7 +3448,8 @@ static void ubatch_prepare_reserve(
 }
 
 ggml_cgraph * llama_context::graph_reserve(
-        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
+        uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx,
+        bool split_only, size_t * sizes, const llama_model * weights) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
 
@@ -3429,11 +3479,11 @@ ggml_cgraph * llama_context::graph_reserve(
 
     auto * res = gf_res_reserve.get();
 
-    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
+    const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type), weights);
 
     res->reset();
 
-    auto * gf = model.build_graph(gparams);
+    auto * gf = gparams.model->build_graph(gparams);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
@@ -3453,6 +3503,8 @@ ggml_cgraph * llama_context::graph_reserve(
             graph_preprocess_fn(dev, gf);
         }
     }
+
+    sched_set_prefill(weights != nullptr);
 
     // initialize scheduler with the specified graph
     if (split_only) {
@@ -3478,9 +3530,11 @@ llm_graph_params llama_context::graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
-                          llm_graph_type   gtype) const {
+                          llm_graph_type   gtype,
+                       const llama_model * weights) const {
+    weights = weights ? weights : &model;
     return {
-        /*.model       =*/ &model,
+        /*.model       =*/ weights,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
@@ -3490,15 +3544,15 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_cache   =*/ weights == &model ? moe_cache.get() : nullptr,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
-        /*.w_scales    =*/ &model.w_scales,
+        /*.w_scales    =*/ &weights->w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
-        /*.cb          =*/ graph_get_cb(),
+        /*.cb          =*/ graph_get_cb(*weights),
         /*.res         =*/ res,
     };
 }
@@ -3546,6 +3600,15 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    struct prefiller_guard {
+        llama_odp_stream * stream;
+        ~prefiller_guard() {
+            if (stream) {
+                stream->finish();
+            }
+        }
+    } guard{ odp.get() };
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
@@ -3559,6 +3622,15 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+void llama_context::sched_set_prefill(bool prefill) {
+    if (!odp) {
+        return;
+    }
+    // Only the decoder may copy experts from its cache.
+    ggml_backend_sched_set_copy_callback(sched.get(), prefill ? nullptr : sched_copy_experts, this);
+    odp->plan(sched.get(), prefill);
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
@@ -3654,7 +3726,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     return true;
 }
 
-llm_graph_cb llama_context::graph_get_cb() const {
+llm_graph_cb llama_context::graph_get_cb(const llama_model & weights) const {
     return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
             ggml_format_name(cur, "%s-%d", name, il);
@@ -3665,10 +3737,10 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched
-        const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
+        const bool full_offload = weights.n_gpu_layers() > weights.hparams.n_layer_all;
         if (ubatch.n_tokens < 32 || full_offload) {
             if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
-                const auto & dev_layer = model.dev_layer(il);
+                const auto & dev_layer = weights.dev_layer(il);
                 for (const auto & backend : backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
@@ -4620,6 +4692,9 @@ void llama_context::perf_reset() {
 
 llama_memory_breakdown llama_context::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data> ret;
+    if (odp) {
+        odp->account(ret);
+    }
     for (const auto & [buft, size] : model.memory_breakdown()) {
         ret[buft].model += size;
     }
@@ -5675,6 +5750,7 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
         case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
+        case LLAMA_PROCESS_TYPE_PREFILL: return ctx->decode(*batch, true);
     }
     return -1;
 }
