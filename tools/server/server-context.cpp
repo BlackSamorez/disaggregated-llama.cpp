@@ -5179,7 +5179,8 @@ private:
         } else {
             if (prefill) {
                 const auto & last = batch.tokens[off + batch.view.size() - 1];
-                slots[last.id_slot].n_prefilled = last.pos[0] + 1;
+                auto &       slot = slots[last.id_slot];
+                slot.n_prefilled  = slot.prompt.tokens.size_up_to_pos(last.pos[0] + 1);
             }
 
             // success, apply batch metrics

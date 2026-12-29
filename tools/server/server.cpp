@@ -154,16 +154,15 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
 
         if (!params.prefiller.empty()) {
-            if (params.n_parallel > 1 || params.embedding || !params.mmproj.path.empty() || !params.mmproj.url.empty() ||
-                !params.control_vectors.empty() || !params.lora_adapters.empty() ||
-                !params.slot_save_path.empty() || !params.cache_disk_path.empty()) {
-                SRV_ERR("%s", "prefiller requires single-slot text generation without adapters or saved state\n");
+            if (params.n_parallel > 1 || params.embedding || !params.control_vectors.empty() ||
+                !params.lora_adapters.empty() || !params.slot_save_path.empty() || !params.cache_disk_path.empty()) {
+                SRV_ERR("%s",
+                        "prefiller requires single-slot generation without control vectors, LoRA or saved state\n");
                 return false;
             }
             SRV_INF("%s", "prefiller: using one slot and same-slot prefix reuse, disabling context shifts and preemption\n");
             params.n_parallel         = 1;
             params.kv_unified_preempt = false;
-            params.no_mmproj          = true;
             params.cache_ram_mib      = 0;
             params.cache_idle_slots   = false;
             params.n_cache_reuse      = 0;

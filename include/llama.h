@@ -309,7 +309,7 @@ extern "C" {
     enum llama_process_type {
         LLAMA_PROCESS_TYPE_ENCODE,
         LLAMA_PROCESS_TYPE_DECODE,
-        LLAMA_PROCESS_TYPE_PREFILL,  // use the paired model for this prompt batch
+        LLAMA_PROCESS_TYPE_PREFILL,  // use the paired model for this prompt batch if available
     };
 
     struct llama_model_kv_override {
@@ -1125,7 +1125,7 @@ extern "C" {
 
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
-    // PREFILL processes a homogeneous prompt batch with the paired prefiller.
+    // PREFILL processes a homogeneous prompt batch with the prefiller, or the decoder if unpaired.
     // Continue with DECODE on the same sequences and context.
     // Use inference contexts only. Pass the target as ctx_other for draft contexts.
     // With prefiller_carve_out, do not modify the decoder weights or use the model concurrently.

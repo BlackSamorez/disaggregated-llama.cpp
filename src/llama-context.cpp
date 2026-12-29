@@ -5751,7 +5751,8 @@ int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
         case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
-        case LLAMA_PROCESS_TYPE_PREFILL: return ctx->decode(*batch, true);
+        case LLAMA_PROCESS_TYPE_PREFILL:
+            return ctx->decode(*batch, ctx->get_model().prefiller != nullptr);
     }
     return -1;
 }

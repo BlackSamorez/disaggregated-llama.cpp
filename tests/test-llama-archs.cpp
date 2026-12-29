@@ -1158,9 +1158,14 @@ static std::vector<float> get_logits(
 
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
-static int32_t get_logits_mixed(
-        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, const std::vector<float> & embd, bool mixed,
-        std::vector<float> & ret, ggml_backend_dev_t dev = nullptr) {
+static int32_t get_logits_mixed(llama_model *                    model,
+                                llama_context *                  lctx,
+                                const std::vector<llama_token> & tokens,
+                                const std::vector<float> &       embd,
+                                bool                             mixed,
+                                std::vector<float> &             ret,
+                                ggml_backend_dev_t               dev   = nullptr,
+                                llama_process_type               phase = LLAMA_PROCESS_TYPE_DECODE) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_embd   = llama_model_n_embd_inp(model);
     const uint32_t n_tokens = tokens.size();
@@ -1208,7 +1213,7 @@ static int32_t get_logits_mixed(
             llama_batch_ext_set_pos(batch.get(), idx, pos);
             llama_batch_ext_set_output_logits(batch.get(), idx, true);
         }
-        const int32_t err = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int32_t err = llama_process(lctx, phase, batch.get());
         if (err != 0) {
             return err;
         }
@@ -1604,6 +1609,15 @@ static bool check_prefiller(const std::string &             path,
         }
     }
     if (!(nmse(logits[0], logits[1]) <= 1e-5)) {
+        return false;
+    }
+
+    // Alternate text and projected embeddings as in a multimodal prompt.
+    const std::vector<float> embd(tokens.size() * llama_model_n_embd_inp(model.get()), 0.1f);
+    if (get_logits_mixed(model.get(), ctx.get(), tokens, embd, false, logits[0]) != 0 ||
+        get_logits_mixed(model.get(), ctx.get(), tokens, embd, false, logits[1], nullptr, LLAMA_PROCESS_TYPE_PREFILL) !=
+            0 ||
+        !(nmse(logits[0], logits[1]) <= 1e-5)) {
         return false;
     }
 

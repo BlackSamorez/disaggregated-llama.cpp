@@ -359,13 +359,15 @@ services:
 
 ### Offloaded disaggregated prefill
 
-Use `--prefiller` with a local GGUF trained or evaluated for your decoder. The prefiller processes the prompt and supplies the logits for the first token. Generation continues with the decoder in the same context. This experimental mode supports one causal text slot.
+Use `--prefiller` with a local GGUF trained or evaluated for your decoder. The prefiller processes the prompt and supplies the logits for the first token. Generation continues with the decoder in the same context. This experimental mode supports one causal slot.
 
 ```sh
 llama-server -m decoder.gguf --prefiller prefiller.gguf -np 1 -sm none -ngl all
 ```
 
 The two GGUFs must have compatible architectures, token IDs and attention or recurrent state. They can use different quantizations. The prefiller uses the decoder's token embeddings and output head and keeps its own normalization weights. Check the quality of the pair before deployment.
+
+For multimodal prompts, pass the decoder's `--mmproj`. The prefiller processes the projected embeddings alongside the prompt text. Use `--no-mmproj-offload` to run the projector on the CPU.
 
 The prefiller loads its layer matrices into RAM. On one CUDA device, two buffers overlap uploads with computation. Each buffer fits the largest layer. Use `--prefiller-carve-out` to borrow idle decoder memory and keep a backup in RAM. If the buffers do not fit there, the server allocates them separately.
 

@@ -195,7 +195,7 @@ static int32_t decode_chunk(
         LOG_INF("decoding %s batch %d/%d, n_tokens_batch = %d\n", name, i_batch+1, n_img_batches, n_tokens_batch);
 
         int64_t t1 = ggml_time_ms();
-        int32_t ret = process(LLAMA_PROCESS_TYPE_DECODE, pos_offset, n_tokens_batch);
+        int32_t ret = process(LLAMA_PROCESS_TYPE_PREFILL, pos_offset, n_tokens_batch);
         if (ret != 0) {
             LOG_ERR("failed to decode %s\n", name);
             return ret;
@@ -271,7 +271,7 @@ int32_t mtmd_helper_eval_chunk_single(mtmd_context * ctx,
             if (logits_last && is_last_token) {
                 llama_batch_ext_set_output_logits(text_batch.get(), idx, true);
             }
-            ret = llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, text_batch.get());
+            ret = llama_process(lctx, LLAMA_PROCESS_TYPE_PREFILL, text_batch.get());
             if (ret != 0) {
                 LOG_ERR("failed to decode text\n");
                 return ret;
